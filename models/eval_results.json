@@ -1,0 +1,7 @@
+{
+  "test_loss": 0.03383989632129669,
+  "test_accuracy": 0.9872047305107117,
+  "epochs_trained": 20,
+  "num_classes": 127,
+  "model_path": "models/japanese_char_model.h5"
+}
