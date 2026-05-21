@@ -1,360 +1,298 @@
 """
-Dataset Manager — Japanese Character Recognition
-==================================================
-Membuat, memvalidasi, dan memisahkan dataset menjadi:
-  dataset/train/   → 70%
-  dataset/val/     → 15%
-  dataset/test/    → 15%
+Dataset Manager — Japanese Character Recognition (HuggingFace)
+===============================================================
+Download dan pisahkan dataset dari HuggingFace:
+  Silviase/JPCharRecog → train / val / test
 
 Penggunaan:
-  python dataset_manager.py --action generate   # Buat dataset sintetik
-  python dataset_manager.py --action split      # Pisahkan dataset
+  python dataset_manager.py --action download   # Download + simpan ke disk
+  python dataset_manager.py --action split      # Pisahkan ke train/val/test
   python dataset_manager.py --action info       # Lihat statistik
+  python dataset_manager.py --action all        # Semua sekaligus
 """
 
 import os
 import sys
-import shutil
-import random
 import json
 import argparse
+import random
 import numpy as np
 from pathlib import Path
+from collections import Counter
+
+# ─── Cek dependensi ───────────────────────────────────────────────
+try:
+    from datasets import load_dataset
+    HF_OK = True
+except ImportError:
+    HF_OK = False
+    print("[ERROR] 'datasets' belum terinstall.")
+    print("  Install: pip install datasets")
 
 try:
     import cv2
     CV2_OK = True
 except ImportError:
     CV2_OK = False
-    print("[ERROR] OpenCV tidak ditemukan. Install: pip install opencv-python")
 
 try:
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image
     PIL_OK = True
 except ImportError:
     PIL_OK = False
-    print("[WARN] Pillow tidak ditemukan. Install: pip install Pillow")
 
-
-# ─── Karakter Jepang ──────────────────────────────────────────────
-HIRAGANA = list("あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん")
-KATAKANA = list("アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン")
-KANJI_BASIC = list("一二三四五六七八九十百千万円年月日時分秒人口大小中上下左右前後東西南北")
-
-ALL_CHARS = HIRAGANA + KATAKANA + KANJI_BASIC
-CLASS_MAP = {i: ch for i, ch in enumerate(ALL_CHARS)}
-CHAR_MAP  = {ch: i for i, ch in enumerate(ALL_CHARS)}
-
-IMG_SIZE = 64
+IMG_SIZE    = 64
+DATASET_HF  = "Silviase/JPCharRecog"
 DATASET_ROOT = Path("dataset")
-SPLITS = {
-    "train": 0.70,
-    "val":   0.15,
-    "test":  0.15,
-}
+
+# Rasio split
+SPLITS = {"train": 0.70, "val": 0.15, "test": 0.15}
 
 
-# ─── Generator Dataset Sintetik ───────────────────────────────────
-class SyntheticDatasetGenerator:
+# ─── Download dari HuggingFace ────────────────────────────────────
+def download_dataset(save_raw=True, out_dir="dataset/raw"):
     """
-    Membuat dataset gambar karakter Jepang secara sintetik
-    menggunakan font sistem (membutuhkan Pillow).
+    Download Silviase/JPCharRecog dari HuggingFace dan simpan
+    sebagai gambar PNG per kelas ke dataset/raw/
     """
+    if not HF_OK:
+        sys.exit(1)
 
-    # Font Jepang yang umumnya ada di sistem
-    FONT_CANDIDATES = [
-        "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
-        "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",          # macOS
-        "C:/Windows/Fonts/msgothic.ttc",                            # Windows
-        "C:/Windows/Fonts/msmincho.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJKjp-Regular.otf",
-    ]
+    print(f"\n[DL] Mengunduh dataset: {DATASET_HF}")
+    print("     (Proses ini membutuhkan koneksi internet...)\n")
 
-    def __init__(self, output_dir="dataset/raw", samples_per_class=50):
-        self.output_dir = Path(output_dir)
-        self.samples_per_class = samples_per_class
-        self.font_path = self._find_font()
+    # Load semua split yang tersedia di dataset ini
+    ds = load_dataset(DATASET_HF)
+    print(f"[OK] Dataset berhasil dimuat!")
+    print(f"     Split tersedia: {list(ds.keys())}")
 
-    def _find_font(self):
-        for fp in self.FONT_CANDIDATES:
-            if os.path.exists(fp):
-                print(f"[OK] Font ditemukan: {fp}")
-                return fp
-        print("[WARN] Font Jepang tidak ditemukan di sistem.")
-        print("  → Unduh NotoSansCJK: https://fonts.google.com/noto/specimen/Noto+Sans+JP")
-        print("  → Simpan di: ./fonts/NotoSansJP-Regular.ttf")
-        if os.path.exists("./fonts/NotoSansJP-Regular.ttf"):
-            return "./fonts/NotoSansJP-Regular.ttf"
-        return None
+    # Gabungkan semua split menjadi satu pool dulu
+    # agar kita bisa re-split dengan rasio sendiri
+    all_images = []
+    all_labels = []
 
-    def _render_char(self, char, font_size=48, augment=True):
-        """Render satu karakter ke gambar PIL dengan augmentasi"""
-        if not PIL_OK:
-            return None
+    for split_name, split_data in ds.items():
+        print(f"     {split_name}: {len(split_data)} sampel")
 
-        img = Image.new("L", (IMG_SIZE, IMG_SIZE), color=255)
-        draw = ImageDraw.Draw(img)
+        # Cek nama kolom yang tersedia
+        if split_name == list(ds.keys())[0]:
+            print(f"     Kolom: {split_data.column_names}")
 
-        if self.font_path:
-            try:
-                font = ImageFont.truetype(self.font_path, font_size)
-            except Exception:
-                font = ImageFont.load_default()
-        else:
-            font = ImageFont.load_default()
+        for item in split_data:
+            # Dataset ini punya kolom 'image' dan 'label'
+            img = item.get("image") or item.get("img")
+            lbl = item.get("label") or item.get("labels")
+            if img is not None and lbl is not None:
+                all_images.append(img)
+                all_labels.append(int(lbl))
 
-        # Posisi tengah
-        bbox = draw.textbbox((0, 0), char, font=font)
-        tw = bbox[2] - bbox[0]
-        th = bbox[3] - bbox[1]
-        x = (IMG_SIZE - tw) // 2 - bbox[0]
-        y = (IMG_SIZE - th) // 2 - bbox[1]
+    print(f"\n  Total sampel terkumpul : {len(all_images)}")
+    print(f"  Jumlah kelas           : {len(set(all_labels))}")
 
-        if augment:
-            # Slight random offset
-            x += random.randint(-4, 4)
-            y += random.randint(-4, 4)
+    # Simpan label mapping
+    label_names = None
+    for split_data in ds.values():
+        feat = split_data.features.get("label")
+        if feat and hasattr(feat, "names"):
+            label_names = feat.names
+            break
 
-        draw.text((x, y), char, fill=0, font=font)
+    if label_names:
+        mapping = {i: name for i, name in enumerate(label_names)}
+        print(f"  Contoh label           : {list(mapping.items())[:5]}...")
+    else:
+        mapping = {i: str(i) for i in set(all_labels)}
+        print("  [WARN] Label names tidak ditemukan, pakai indeks numerik.")
 
-        if augment:
-            img = self._augment(img)
+    # Simpan metadata
+    DATASET_ROOT.mkdir(parents=True, exist_ok=True)
+    with open(DATASET_ROOT / "label_mapping.json", "w", encoding="utf-8") as f:
+        json.dump(mapping, f, ensure_ascii=False, indent=2)
+    print(f"  Label mapping disimpan : dataset/label_mapping.json")
 
-        return img
+    if not save_raw:
+        return all_images, all_labels, mapping
 
-    def _augment(self, pil_img):
-        """Augmentasi sederhana: rotasi, noise, blur"""
-        import random
-        # Random rotation ±10°
-        angle = random.uniform(-10, 10)
-        pil_img = pil_img.rotate(angle, fillcolor=255)
+    # Simpan gambar ke disk
+    raw_dir = Path(out_dir)
+    print(f"\n[SAVE] Menyimpan gambar ke: {raw_dir}")
 
-        # Convert ke array numpy untuk noise
-        arr = np.array(pil_img).astype(np.float32)
-        noise = np.random.normal(0, 8, arr.shape)
-        arr = np.clip(arr + noise, 0, 255).astype(np.uint8)
+    saved = 0
+    for idx, (img, lbl) in enumerate(zip(all_images, all_labels)):
+        class_dir = raw_dir / f"class_{lbl:03d}"
+        class_dir.mkdir(parents=True, exist_ok=True)
 
-        if CV2_OK and random.random() > 0.5:
-            arr = cv2.GaussianBlur(arr, (3, 3), 0)
+        # Simpan info kelas sekali saja
+        info_file = class_dir / "class_info.json"
+        if not info_file.exists():
+            info = {"index": lbl, "char": mapping.get(lbl, str(lbl))}
+            with open(info_file, "w", encoding="utf-8") as f:
+                json.dump(info, f, ensure_ascii=False, indent=2)
 
-        return Image.fromarray(arr)
+        # Simpan gambar
+        out_path = class_dir / f"sample_{idx:06d}.png"
+        if not out_path.exists():
+            if PIL_OK and isinstance(img, Image.Image):
+                img_gray = img.convert("L").resize((IMG_SIZE, IMG_SIZE))
+                img_gray.save(out_path)
+            elif CV2_OK and isinstance(img, np.ndarray):
+                img_resized = cv2.resize(img, (IMG_SIZE, IMG_SIZE))
+                cv2.imwrite(str(out_path), img_resized)
+            saved += 1
 
-    def generate(self):
-        """Generate dataset untuk semua kelas"""
-        if not PIL_OK:
-            print("[ERROR] Pillow diperlukan untuk generate dataset sintetik.")
-            print("  Install: pip install Pillow")
-            return
+        if (idx + 1) % 500 == 0:
+            print(f"  Progress: {idx+1}/{len(all_images)} gambar...")
 
-        print(f"\n[GEN] Membuat dataset sintetik...")
-        print(f"  Kelas    : {len(ALL_CHARS)}")
-        print(f"  Sampel   : {self.samples_per_class} per kelas")
-        print(f"  Total    : {len(ALL_CHARS) * self.samples_per_class} gambar")
-        print(f"  Output   : {self.output_dir}\n")
-
-        total = 0
-        for idx, char in enumerate(ALL_CHARS):
-            # Nama folder aman (tanpa karakter unicode di nama)
-            class_dir = self.output_dir / f"class_{idx:03d}"
-            class_dir.mkdir(parents=True, exist_ok=True)
-
-            # Simpan metadata kelas
-            meta = {"index": idx, "char": char, "unicode": hex(ord(char))}
-            with open(class_dir / "class_info.json", "w", encoding="utf-8") as f:
-                json.dump(meta, f, ensure_ascii=False, indent=2)
-
-            for s in range(self.samples_per_class):
-                # Variasikan ukuran font sedikit
-                fsize = random.randint(36, 52)
-                img = self._render_char(char, font_size=fsize, augment=(s > 0))
-                if img is None:
-                    continue
-                img.save(class_dir / f"sample_{s:04d}.png")
-                total += 1
-
-            if (idx + 1) % 10 == 0:
-                print(f"  [{idx+1:3d}/{len(ALL_CHARS)}] {char}  → {total} gambar dibuat")
-
-        print(f"\n[OK] Dataset sintetik selesai: {total} gambar di {self.output_dir}")
+    print(f"\n[OK] {saved} gambar disimpan ke {raw_dir}")
+    return all_images, all_labels, mapping
 
 
-# ─── Dataset Splitter ─────────────────────────────────────────────
-class DatasetSplitter:
+# ─── Split Dataset ────────────────────────────────────────────────
+def split_dataset(source_dir="dataset/raw", seed=42,
+                  train=0.70, val=0.15, test=0.15):
     """
-    Memisahkan dataset menjadi train / val / test
-    dengan distribusi yang seimbang per kelas.
+    Pisahkan dataset dari source_dir ke train/val/test
+    dengan distribusi seimbang per kelas (stratified split).
     """
+    random.seed(seed)
+    np.random.seed(seed)
 
-    def __init__(self, source_dir="dataset/raw", dest_root="dataset",
-                 train=0.70, val=0.15, test=0.15, seed=42):
-        self.source_dir = Path(source_dir)
-        self.dest_root  = Path(dest_root)
-        self.ratios = {"train": train, "val": val, "test": test}
-        self.seed = seed
-        random.seed(seed)
-        np.random.seed(seed)
+    source = Path(source_dir)
+    if not source.exists():
+        print(f"[ERROR] Folder tidak ditemukan: {source}")
+        print("  Jalankan dulu: python dataset_manager.py --action download")
+        return
 
-    def split(self):
-        """Jalankan pemisahan dataset"""
-        if not self.source_dir.exists():
-            print(f"[ERROR] Direktori sumber tidak ditemukan: {self.source_dir}")
-            print("  Jalankan dulu: python dataset_manager.py --action generate")
-            return
+    class_dirs = sorted([d for d in source.iterdir() if d.is_dir()])
+    if not class_dirs:
+        print(f"[ERROR] Tidak ada folder kelas di {source}")
+        return
 
-        # Buat direktori tujuan
-        for split in self.ratios:
-            (self.dest_root / split).mkdir(parents=True, exist_ok=True)
+    print(f"\n[SPLIT] Memisahkan dataset (stratified)...")
+    print(f"  Rasio  : train={train:.0%}  val={val:.0%}  test={test:.0%}")
+    print(f"  Seed   : {seed}\n")
 
-        class_dirs = sorted([d for d in self.source_dir.iterdir() if d.is_dir()])
-        if not class_dirs:
-            print(f"[ERROR] Tidak ada folder kelas di {self.source_dir}")
-            return
+    for split in ("train", "val", "test"):
+        (DATASET_ROOT / split).mkdir(parents=True, exist_ok=True)
 
-        print(f"\n[SPLIT] Memisahkan dataset...")
-        print(f"  Sumber  : {self.source_dir}")
-        print(f"  Rasio   : train={self.ratios['train']:.0%}  "
-              f"val={self.ratios['val']:.0%}  test={self.ratios['test']:.0%}\n")
+    stats = Counter()
 
-        stats = {"train": 0, "val": 0, "test": 0, "classes": 0}
+    for class_dir in class_dirs:
+        images = sorted(
+            list(class_dir.glob("*.png")) +
+            list(class_dir.glob("*.jpg"))
+        )
+        if not images:
+            continue
 
-        for class_dir in class_dirs:
-            images = list(class_dir.glob("*.png")) + \
-                     list(class_dir.glob("*.jpg")) + \
-                     list(class_dir.glob("*.jpeg"))
+        random.shuffle(images)
+        n = len(images)
+        n_train = int(n * train)
+        n_val   = int(n * val)
 
-            if not images:
-                continue
-
-            random.shuffle(images)
-            n = len(images)
-            n_train = int(n * self.ratios["train"])
-            n_val   = int(n * self.ratios["val"])
-
-            split_indices = {
-                "train": images[:n_train],
-                "val":   images[n_train:n_train + n_val],
-                "test":  images[n_train + n_val:],
-            }
-
-            for split_name, files in split_indices.items():
-                dest_class = self.dest_root / split_name / class_dir.name
-                dest_class.mkdir(parents=True, exist_ok=True)
-
-                for src_file in files:
-                    shutil.copy2(src_file, dest_class / src_file.name)
-                    stats[split_name] += 1
-
-                # Copy info kelas
-                info_file = class_dir / "class_info.json"
-                if info_file.exists():
-                    shutil.copy2(info_file, dest_class / "class_info.json")
-
-            stats["classes"] += 1
-
-        # Simpan info split
-        split_info = {
-            "total_classes": stats["classes"],
-            "train_images":  stats["train"],
-            "val_images":    stats["val"],
-            "test_images":   stats["test"],
-            "ratios": self.ratios,
-            "seed": self.seed,
+        buckets = {
+            "train": images[:n_train],
+            "val":   images[n_train : n_train + n_val],
+            "test":  images[n_train + n_val:],
         }
-        with open(self.dest_root / "split_info.json", "w") as f:
-            json.dump(split_info, f, indent=2)
 
-        print(f"  Kelas   : {stats['classes']}")
-        print(f"  Train   : {stats['train']} gambar")
-        print(f"  Val     : {stats['val']} gambar")
-        print(f"  Test    : {stats['test']} gambar")
-        print(f"\n[OK] Split selesai → {self.dest_root}/")
+        for split_name, files in buckets.items():
+            dest = DATASET_ROOT / split_name / class_dir.name
+            dest.mkdir(parents=True, exist_ok=True)
+
+            for src in files:
+                import shutil
+                shutil.copy2(src, dest / src.name)
+                stats[split_name] += 1
+
+            # Copy class_info.json
+            info = class_dir / "class_info.json"
+            if info.exists():
+                import shutil
+                shutil.copy2(info, dest / "class_info.json")
+
+    # Simpan ringkasan split
+    summary = {
+        "train": stats["train"],
+        "val":   stats["val"],
+        "test":  stats["test"],
+        "total": sum(stats.values()),
+        "classes": len(class_dirs),
+        "ratios": {"train": train, "val": val, "test": test},
+        "seed": seed,
+    }
+    with open(DATASET_ROOT / "split_info.json", "w") as f:
+        json.dump(summary, f, indent=2)
+
+    print(f"  Kelas  : {summary['classes']}")
+    print(f"  Train  : {stats['train']} gambar")
+    print(f"  Val    : {stats['val']} gambar")
+    print(f"  Test   : {stats['test']} gambar")
+    print(f"  Total  : {summary['total']} gambar")
+    print(f"\n[OK] Split selesai → dataset/train|val|test")
 
 
-# ─── Info & Statistik ─────────────────────────────────────────────
-def show_dataset_info(dataset_root="dataset"):
-    """Tampilkan statistik dataset"""
-    root = Path(dataset_root)
-    info_file = root / "split_info.json"
-
+# ─── Info Statistik ───────────────────────────────────────────────
+def show_info():
     print("\n" + "="*50)
     print("  STATISTIK DATASET")
     print("="*50)
 
+    info_file = DATASET_ROOT / "split_info.json"
     if info_file.exists():
         with open(info_file) as f:
             info = json.load(f)
-        print(f"  Kelas     : {info['total_classes']}")
-        print(f"  Train     : {info['train_images']} gambar")
-        print(f"  Val       : {info['val_images']} gambar")
-        print(f"  Test      : {info['test_images']} gambar")
-        total = info['train_images'] + info['val_images'] + info['test_images']
-        print(f"  Total     : {total} gambar")
-        print(f"  Rasio     : {info['ratios']}")
+        print(f"  Sumber   : {DATASET_HF}")
+        print(f"  Kelas    : {info['classes']}")
+        print(f"  Train    : {info['train']} gambar")
+        print(f"  Val      : {info['val']} gambar")
+        print(f"  Test     : {info['test']} gambar")
+        print(f"  Total    : {info['total']} gambar")
 
-    # Hitung per-split
-    for split in ["train", "val", "test"]:
-        split_dir = root / split
+    lbl_file = DATASET_ROOT / "label_mapping.json"
+    if lbl_file.exists():
+        with open(lbl_file, encoding="utf-8") as f:
+            mapping = json.load(f)
+        print(f"\n  Contoh kelas:")
+        for i, (k, v) in enumerate(mapping.items()):
+            print(f"    [{k:>3}] {v}")
+            if i >= 9:
+                print(f"    ... ({len(mapping)} total)")
+                break
+
+    for split in ("train", "val", "test"):
+        split_dir = DATASET_ROOT / split
         if not split_dir.exists():
             continue
         classes = [d for d in split_dir.iterdir() if d.is_dir()]
-        total_imgs = sum(
-            len(list(c.glob("*.png")) + list(c.glob("*.jpg")))
-            for c in classes
-        )
-        print(f"\n  {split.upper():6s}: {len(classes)} kelas, {total_imgs} gambar")
-
-        if classes:
-            counts = []
-            for c in classes:
-                n = len(list(c.glob("*.png")) + list(c.glob("*.jpg")))
-                counts.append(n)
-            if counts:
-                print(f"    Min/Max/Avg per kelas: "
-                      f"{min(counts)} / {max(counts)} / {np.mean(counts):.1f}")
+        imgs = sum(len(list(c.glob("*.png"))) for c in classes)
+        print(f"\n  {split.upper():6s}: {len(classes)} kelas, {imgs} gambar")
 
     print("="*50)
 
 
 # ─── CLI ──────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Dataset Manager untuk Japanese Character OCR")
-    parser.add_argument("--action", choices=["generate", "split", "info", "all"],
-                        default="info",
-                        help="generate=buat dataset sintetik | split=pisahkan | info=statistik | all=keduanya")
-    parser.add_argument("--samples", type=int, default=50,
-                        help="Jumlah sampel per kelas saat generate (default: 50)")
-    parser.add_argument("--source", default="dataset/raw",
-                        help="Folder sumber gambar untuk split (default: dataset/raw)")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--action",
+                        choices=["download", "split", "info", "all"],
+                        default="info")
     parser.add_argument("--train", type=float, default=0.70)
     parser.add_argument("--val",   type=float, default=0.15)
     parser.add_argument("--test",  type=float, default=0.15)
+    parser.add_argument("--seed",  type=int,   default=42)
     args = parser.parse_args()
 
     if abs(args.train + args.val + args.test - 1.0) > 0.001:
-        print("[ERROR] train + val + test harus = 1.0")
+        print("[ERROR] --train + --val + --test harus = 1.0")
         sys.exit(1)
 
-    if args.action in ("generate", "all"):
-        gen = SyntheticDatasetGenerator(samples_per_class=args.samples)
-        gen.generate()
+    if args.action in ("download", "all"):
+        download_dataset()
 
     if args.action in ("split", "all"):
-        splitter = DatasetSplitter(
-            source_dir=args.source,
-            train=args.train, val=args.val, test=args.test
-        )
-        splitter.split()
+        split_dataset(train=args.train, val=args.val,
+                      test=args.test, seed=args.seed)
 
     if args.action in ("info", "all"):
-        show_dataset_info()
-
-    if args.action == "info":
-        # Coba tampilkan walau belum ada split
-        raw_dir = Path("dataset/raw")
-        if raw_dir.exists():
-            classes = [d for d in raw_dir.iterdir() if d.is_dir()]
-            if classes:
-                print(f"\n  RAW: {len(classes)} kelas di {raw_dir}")
-        else:
-            print("\n  Belum ada dataset. Jalankan: python dataset_manager.py --action generate")
+        show_info()

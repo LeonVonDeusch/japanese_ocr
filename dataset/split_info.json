@@ -1,8 +1,9 @@
 {
-  "total_classes": 127,
-  "train_images": 4445,
-  "val_images": 889,
-  "test_images": 1016,
+  "train": 4445,
+  "val": 889,
+  "test": 1016,
+  "total": 6350,
+  "classes": 127,
   "ratios": {
     "train": 0.7,
     "val": 0.15,

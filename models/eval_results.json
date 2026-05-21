@@ -1,7 +1,8 @@
 {
-  "test_loss": 0.03383989632129669,
-  "test_accuracy": 0.9872047305107117,
+  "source": "disk",
+  "dataset": "Silviase/JPCharRecog",
+  "test_loss": 0.026744112372398376,
+  "test_accuracy": 0.9911417365074158,
   "epochs_trained": 20,
-  "num_classes": 127,
-  "model_path": "models/japanese_char_model.h5"
+  "num_classes": 127
 }
